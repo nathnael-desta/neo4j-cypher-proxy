@@ -39,8 +39,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=[
         "http://localhost:8080",
-        "https://your-client-app-domain.com",
-        "https://neo4j-tracks-recs.vercel.app"
+        "https://neo4j-tracks-recs.vercel.app",
     ],
     allow_credentials=True,
     allow_methods=["*"],
@@ -120,13 +119,12 @@ def health():
     return {"ok": True}
 
 def run_statements(statements: list[Stmt]):
-    with GraphDatabase.driver(URI, auth=(USER, PASS)) as d:
-        with d.session(database=NEO4J_DB) as s:
-            out = []
-            for st in statements:
-                res = s.run(st.statement, st.parameters or {})
-                out.append([r.data() for r in res])
-            return out
+    with driver.session(database=NEO4J_DB) as s:
+        out = []
+        for st in statements:
+            res = s.run(st.statement, st.parameters or {})
+            out.append([r.data() for r in res])
+        return out
 
 @app.post("/cypher")
 def cypher(body: CypherBody, authorization: str = Header(default="")):
@@ -142,7 +140,7 @@ def cypher(body: CypherBody, authorization: str = Header(default="")):
 
 def require_auth(authorization: Optional[str] = Header(None, alias="Authorization")):
     if not API_TOKEN:
-        return
+        raise HTTPException(status_code=401, detail="API authentication is not configured")
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="Missing or invalid Authorization header")
     token = authorization.split(" ", 1)[1]
@@ -269,7 +267,7 @@ MATCH (a:Track)-[r:InSameSession]-(b:Track)
 WHERE id(a) < id(b)
 RETURN a.trackId AS A, b.trackId AS B, r.popularity AS pop
 ORDER BY pop DESC
-LIMIT 20
+LIMIT $limit
 """
 
 @app.get("/tracks/search", response_model=SearchResponse)
@@ -396,7 +394,7 @@ async def llm_explain_recs(
 
     url = (
         f"https://generativelanguage.googleapis.com/v1beta/models/"
-        f"{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
+        f"{GEMINI_MODEL}:generateContent"
     )
     payload = {
         "contents": [
@@ -407,7 +405,11 @@ async def llm_explain_recs(
     try:
         logger.info("💬 Calling Gemini model=%s", GEMINI_MODEL)
         async with httpx.AsyncClient(timeout=8) as client:
-            r = await client.post(url, json=payload)
+            r = await client.post(
+                url,
+                json=payload,
+                headers={"x-goog-api-key": GEMINI_API_KEY},
+            )
             r.raise_for_status()
             data = r.json()
             # Best-effort extract
@@ -441,32 +443,24 @@ async def get_track_recommendations(
         logger.info("❌ Track not found for recs: %s", track_id)
         raise HTTPException(status_code=404, detail="Track not found")
 
-    # Run recs via internal /cypher (same as before)
-    body = CypherBody(
-        statements=[
-            Stmt(
-                statement=TRACK_RECOMMENDATION_CYPHER,
-                parameters={"trackId": track_id, "k": k, "decay": DECAY_RATE}
-            )
-        ]
-    )
+    # Execute recommendation query directly via the shared Neo4j driver
+    try:
+        rec_rows = run_query(
+            TRACK_RECOMMENDATION_CYPHER,
+            {"trackId": track_id, "k": k, "decay": DECAY_RATE},
+        )
+    except (SessionExpired, ServiceUnavailable, OSError) as e:
+        logger.warning("♻️  /recommendations retry after exception: %s", e)
+        rec_rows = run_query(
+            TRACK_RECOMMENDATION_CYPHER,
+            {"trackId": track_id, "k": k, "decay": DECAY_RATE},
+        )
 
-    cypher_url = "https://neo4j-cypher-proxy.onrender.com/cypher"
-    headers = {
-        "Authorization": f"Bearer {API_TOKEN}",
-        "Content-Type": "application/json",
-    }
-    async with httpx.AsyncClient(timeout=15) as client:
-        logger.info("➡️  Posting to cypher proxy: %s", cypher_url)
-        resp = await client.post(cypher_url, json=body.model_dump(), headers=headers)
-        resp.raise_for_status()
-
-    results = resp.json().get("results", [])
-    if not results or not results[0]:
+    if not rec_rows:
         logger.info("⚠️  Empty recs result for %s", track_id)
         return RecommendationResponseV2(recommendations=[], source="none", explanation=None)
 
-    first = results[0][0]
+    first = rec_rows[0]
     recs = first.get("recommendations", [])
     source = first.get("source", "unknown")
     logger.info("✅ Recs computed | count=%d | source=%s", len(recs), source)

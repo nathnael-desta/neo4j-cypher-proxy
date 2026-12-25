@@ -30,7 +30,7 @@ Set the following environment variables (loaded from `.env` locally when `RENDER
 | `NEO4J_USER` | Yes | — | Neo4j username |
 | `NEO4J_PASS` | Yes | — | Neo4j password |
 | `NEO4J_DB` | No | `neo4j` | Target Neo4j database name |
-| `API_TOKEN` | Yes (for `/cypher`) | — | Bearer token checked on `Authorization: Bearer <token>` |
+| `API_TOKEN` | Yes (protected routes) | — | Bearer token checked on `Authorization: Bearer <token>` |
 | `GEMINI_API_KEY` | No | `""` | Enables 3–5 sentence LLM recommendation explanations when set |
 | `GEMINI_MODEL` | No | `gemini-2.5-flash-lite` | Gemini model ID for explanations |
 
